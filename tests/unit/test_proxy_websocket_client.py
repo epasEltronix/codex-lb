@@ -2500,3 +2500,24 @@ async def test_live_connector_preserves_version_specific_alpha_without_synthesis
     assert lowered.get("openai-alpha") == supplied_alpha
     assert "openai-beta" not in lowered
     assert "sec-websocket-protocol" not in lowered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["consumer_backpressure", "secret-phase-token"])
+async def test_native_websocket_failure_logs_fixed_phase_without_exception_content(caplog, phase):
+    class NativeConnection(_FakeNativeWebSocket):
+        async def receive(self):
+            raise NativeEgressTransportError("secret-auth-token private-user-payload", failure_phase=phase)
+
+    websocket = NativeUpstreamWebSocket(cast(Any, NativeConnection()))
+    message = await websocket.receive()
+    assert message.kind == "error"
+    assert message.error == "Upstream websocket receive failed"
+    assert "secret" not in caplog.text
+    assert "private-user-payload" not in caplog.text
+    if phase == "consumer_backpressure":
+        assert "failure_phase=consumer_backpressure" in caplog.text
+        assert proxy_websocket_module.is_account_neutral_websocket_error_code(message.error_code)
+    else:
+        assert "failure_phase=unknown" in caplog.text
+        assert message.error_code is None

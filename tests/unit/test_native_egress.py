@@ -1594,3 +1594,87 @@ async def test_interpreted_sse_rejects_invalid_metadata_without_replay(
         assert not client._streams
     finally:
         await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "message,expected_size",
+    [
+        (NativeWebSocketMessage(kind="text", text="éé"), 4),
+        (NativeWebSocketMessage(kind="binary", data=b"1234"), 4),
+        (NativeWebSocketMessage(kind="close", close_reason="éé"), 4),
+        (
+            NativeWebSocketMessage(
+                kind="text",
+                text="{}",
+                responses_interpreted=True,
+                payload={},
+                event_type="é",
+                routing=NativeWebSocketRoutingMetadata("é", -17),
+            ),
+            11,
+        ),
+    ],
+)
+def test_decoded_websocket_message_queue_accounts_for_payload_bytes(message, expected_size):
+    queue = native_egress_module._BoundedPayloadQueue(
+        max_events=4,
+        max_bytes=expected_size,
+        payload_size=native_egress_module._websocket_message_payload_size,
+    )
+    queue.put_nowait(message)
+    assert queue.queued_bytes == expected_size
+    with pytest.raises(asyncio.QueueFull):
+        queue.put_nowait(message)
+    assert queue.get_nowait() == message
+    assert queue.queued_bytes == 0
+    queue.put_nowait(message)
+    assert queue.get_nowait() == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", [False, "events", "bytes"])
+async def test_native_websocket_burst_preserves_acknowledgements_and_isolates_overflow(tmp_path, monkeypatch, overflow):
+    if overflow == "events":
+        monkeypatch.setattr(native_egress_module, "_NATIVE_STREAM_QUEUE_LIMIT", 8)
+    elif overflow == "bytes":
+        monkeypatch.setattr(native_egress_module, "_NATIVE_STREAM_QUEUE_BYTES_LIMIT", 64)
+    source = _websocket_helper_source().replace(
+        '    elif kind == "websocket_send_text":\n',
+        """    elif kind == "websocket_send_text":
+        if command["text"] == "burst":
+            for i in range(256):
+                print(json.dumps({"type": "websocket_text", "request_id": request_id, "text": str(i)}), flush=True)
+            print(json.dumps({
+                "type": "websocket_sent", "request_id": request_id,
+                "command_id": command["command_id"],
+            }), flush=True)
+            continue
+""",
+    )
+    helper = tmp_path / "native-helper"
+    _write_helper(helper, source)
+    client = SubprocessNativeEgressClient(helper)
+    request = NativeWebSocketRequest(
+        url="wss://example.test/codex/responses",
+        headers={"user-agent": "codex-cli", "sec-websocket-protocol": "openai"},
+        connect_timeout_seconds=2,
+        max_message_bytes=1024,
+    )
+    left, right = await asyncio.gather(client.websocket(request), client.websocket(request))
+    try:
+        if overflow:
+            with pytest.raises(NativeEgressTransportError) as caught:
+                await asyncio.wait_for(left.send_text("burst"), 5)
+            assert caught.value.failure_phase == "consumer_backpressure"
+            assert left._completed
+            assert left._request_id not in client._streams
+        else:
+            await asyncio.wait_for(left.send_text("burst"), 5)
+            assert [(await left.receive()).text for _ in range(256)] == [str(i) for i in range(256)]
+            assert left._messages.queued_bytes == 0
+        await right.send_text("healthy")
+        assert (await right.receive()).text == "echo:healthy"
+        assert client._process is not None and client._process.returncode is None
+    finally:
+        await asyncio.gather(left.close(), right.close(), return_exceptions=True)
+        await client.aclose()

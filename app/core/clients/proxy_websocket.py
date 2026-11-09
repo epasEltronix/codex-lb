@@ -516,12 +516,34 @@ def _native_websocket_transport_error(
     operation: str,
 ) -> UpstreamWebSocketTransportError:
     phase = exc.failure_phase if isinstance(exc, NativeEgressTransportError) else "protocol"
+    # Never log the exception text: a helper/protocol failure may carry
+    # upstream content. Fixed categories make local buffer failures visible.
+    safe_phases = {
+        "setup",
+        "connect",
+        "transport",
+        "protocol",
+        "liveness_timeout",
+        "helper_exit",
+        "helper_read",
+        "helper_write",
+        "shutdown",
+        "consumer_backpressure",
+        "cancelled",
+        "websocket_receive",
+        "websocket_send",
+    }
+    logger.warning(
+        "Native websocket transport failure operation=%s failure_phase=%s",
+        operation if operation in {"send", "receive"} else "unknown",
+        phase if phase in safe_phases else "unknown",
+    )
     if phase == "liveness_timeout":
         return UpstreamWebSocketTransportError(
             f"Upstream websocket {operation} failed",
             error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
         )
-    account_neutral = phase in {"helper_exit", "helper_read", "helper_write", "shutdown"}
+    account_neutral = phase in {"helper_exit", "helper_read", "helper_write", "shutdown", "consumer_backpressure"}
     return UpstreamWebSocketTransportError(
         f"Upstream websocket {operation} failed",
         error_code=PROCESS_NETWORK_UNAVAILABLE_CODE if account_neutral else "upstream_unavailable",

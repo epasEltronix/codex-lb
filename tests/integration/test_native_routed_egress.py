@@ -226,3 +226,56 @@ async def test_direct_sse_and_routed_http_websocket_share_native_helper(
             await close_discovered_native_egress_client()
             direct_server.close()
             await direct_server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_native_responses_websocket_delivers_burst_after_consumer_pause(monkeypatch):
+    """A brief bridge/spool pause must not turn a healthy stream into reconnects."""
+    from app.core.clients import proxy_websocket as websocket_module
+
+    helper_value = os.environ.get("CODEX_LB_NATIVE_EGRESS_TEST_BINARY")
+    if not helper_value:
+        pytest.skip("set CODEX_LB_NATIVE_EGRESS_TEST_BINARY for the native wire probe")
+    client = SubprocessNativeEgressClient(Path(helper_value))
+    burst_sent = asyncio.Event()
+    frames = [
+        json.dumps({"type": "response.output_text.delta", "delta": str(i), "sequence_number": i}) for i in range(256)
+    ]
+    frames.append(json.dumps({"type": "response.completed", "response": {"id": "resp_burst"}}))
+
+    async def handler(websocket):
+        assert await websocket.recv() == "probe"
+        for frame in frames:
+            await websocket.send(frame)
+        burst_sent.set()
+        await websocket.wait_closed()
+
+    monkeypatch.setattr(websocket_module, "discover_native_egress_client", lambda: client)
+    async with websocket_serve(handler, "127.0.0.1", 0, compression="deflate") as server:
+        port = server.sockets[0].getsockname()[1]
+        upstream = None
+        try:
+            upstream = await _connect_upstream_websocket(
+                {},
+                "synthetic-token",
+                None,
+                url=f"ws://127.0.0.1:{port}/codex/responses",
+                allow_direct_egress=True,
+                policy=_RESPONSES_WEBSOCKET_POLICY,
+            )
+            await upstream.send_text("probe")
+            await asyncio.wait_for(burst_sent.wait(), 5)
+            # Let the helper deliver its burst while a bridge consumer awaits
+            # unrelated work. No database, external network, or real credentials.
+            await asyncio.sleep(0.1)
+            received = []
+            for _ in frames:
+                message = await asyncio.wait_for(upstream.receive(), 5)
+                assert message.kind == "text", message
+                received.append(message.text)
+            assert received == frames
+            assert client._process is not None and client._process.returncode is None
+        finally:
+            if upstream is not None:
+                await upstream.close()
+            await client.aclose()

@@ -619,7 +619,7 @@ class NativeEgressWebSocket:
                     text = item.get("text")
                     if not isinstance(text, str):
                         raise NativeEgressProtocolError("native websocket text event is invalid")
-                    self._queue_message(NativeWebSocketMessage(kind="text", text=text))
+                    await self._queue_message(NativeWebSocketMessage(kind="text", text=text))
                     continue
                 if event_type == "websocket_responses_text":
                     text = item.get("text")
@@ -638,7 +638,7 @@ class NativeEgressWebSocket:
                         or (sequence is not None and type(sequence) is not int)
                     ):
                         raise NativeEgressProtocolError("native Responses websocket event is invalid")
-                    self._queue_message(
+                    await self._queue_message(
                         NativeWebSocketMessage(
                             kind="text",
                             text=text,
@@ -657,7 +657,7 @@ class NativeEgressWebSocket:
                         data = base64.b64decode(encoded, validate=True)
                     except ValueError as exc:
                         raise NativeEgressProtocolError("native websocket binary event is not base64") from exc
-                    self._queue_message(NativeWebSocketMessage(kind="binary", data=data))
+                    await self._queue_message(NativeWebSocketMessage(kind="binary", data=data))
                     continue
                 if event_type == "websocket_close":
                     code = item.get("code")
@@ -670,7 +670,7 @@ class NativeEgressWebSocket:
                     if not isinstance(close_frame_received, bool):
                         raise NativeEgressProtocolError("native websocket close frame provenance is invalid")
                     self._remote_closed = True
-                    self._queue_message(
+                    await self._queue_message(
                         NativeWebSocketMessage(
                             kind="close",
                             close_code=code,
@@ -717,9 +717,12 @@ class NativeEgressWebSocket:
                 self._queue_terminal(terminal_failure)
             self._finish()
 
-    def _queue_message(self, message: NativeWebSocketMessage) -> None:
+    async def _queue_message(self, message: NativeWebSocketMessage) -> None:
         try:
             self._messages.put_nowait(message)
+            # A buffered helper burst must not outrun a ready bridge consumer.
+            # Keep this non-blocking for send acknowledgements and siblings.
+            await asyncio.sleep(0)
         except asyncio.QueueFull as exc:
             while not self._messages.empty():
                 with contextlib.suppress(asyncio.QueueEmpty):
