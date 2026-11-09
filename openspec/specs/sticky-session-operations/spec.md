@@ -3,7 +3,9 @@
 ## Purpose
 
 Define sticky-session operation contracts so durable sessions, dashboard affinity, and prompt-cache affinity stay distinct.
+
 ## Requirements
+
 ### Requirement: Sticky sessions are explicitly typed
 
 The system SHALL persist each sticky-session mapping with an explicit kind so durable Codex backend affinity, durable dashboard sticky-thread routing, and bounded prompt-cache affinity can be managed independently. Budget-pressure reallocation MUST apply only to mappings whose kind/source is soft. A raw or legacy `codex_session` mapping MUST remain owner-bound because it may represent explicit turn-state continuity; budget pressure MUST NOT delete or rebind it.
@@ -1603,3 +1605,28 @@ When a pre-visible upstream failure on the HTTP stream transport is a code-less 
 - **THEN** the failover decision is `failover_next`
 - **AND** the next selection excludes account A and, while another candidate exists, the burst cooldown steers it away from A as well
 
+### Requirement: Bridge creation waits for temporary owner backoff
+Bridge creation for a required continuity owner returning `hard_affinity_saturated` with message `No available accounts` MUST retry the same owner for at most 35 seconds, bounded by the request budget. It MUST release failed-selection leases before waiting through the service scheduler. Exhaustion MUST preserve the existing continuity error.
+
+#### Scenario: Active owner recovers after transport-error backoff
+- **GIVEN** an anchored continuation on either native or public Responses HTTP routes and an active owner in temporary error backoff
+- **WHEN** that same owner recovers within the bounded wait
+- **THEN** the request succeeds using that owner and preserves its previous-response anchor
+
+#### Scenario: Owner remains unavailable
+- **GIVEN** a required continuity owner that does not recover
+- **WHEN** the 35-second recovery window or request budget expires
+- **THEN** the request receives the existing continuity error without dispatching to another account
+
+### Requirement: Owner backoff recovery preserves ownership
+Temporary-owner recovery MUST NOT switch accounts, remove anchors, or enable fallback. An excluded owner or an owner known to no longer exist MUST NOT earn a recovery wait. Cancellation MUST propagate without upstream dispatch.
+
+#### Scenario: Owner is excluded or deleted
+- **GIVEN** a continuation whose required owner is excluded by the caller or known to no longer exist
+- **WHEN** bridge creation cannot select the owner
+- **THEN** it fails closed immediately without a recovery wait
+
+#### Scenario: Recovery wait is cancelled
+- **GIVEN** a continuation waiting for its owner to recover
+- **WHEN** its caller cancels the wait
+- **THEN** cancellation propagates without opening an upstream connection

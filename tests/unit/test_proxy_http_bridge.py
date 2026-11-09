@@ -47911,3 +47911,72 @@ async def test_http_bridge_reader_stamps_the_upstream_terminal_when_it_parses_th
 
     assert observed == {"terminal_at": 112.0, "finalizer_entered_at": 122.0}
     assert request_state.upstream_terminal_at == 112.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocker", ["timeout", "excluded", "deleted", "cancelled"])
+@pytest.mark.parametrize("request_budget", [10, 100])
+async def test_create_http_bridge_owner_backoff_is_bounded_and_cancellable(monkeypatch, blocker, request_budget):
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    key = proxy_service._HTTPBridgeSessionKey("session_header", "backoff-owner", None)
+    now = time.monotonic()
+    started = now
+    selection = proxy_service.AccountSelection(
+        account=None,
+        error_message="No available accounts",
+        error_code="hard_affinity_saturated",
+        continuity_owner_no_longer_exists=blocker == "deleted",
+        hard_affinity_owner_excluded=blocker == "excluded",
+    )
+    select_account = AsyncMock(return_value=selection)
+    waits = []
+
+    async def wait_for_recovery(_selection, **kwargs):
+        nonlocal now
+        remaining = kwargs["max_sleep_seconds"]
+        waits.append(remaining)
+        if blocker == "cancelled":
+            raise asyncio.CancelledError
+        if remaining <= 0:
+            return False
+        now += min(2, remaining)
+        return True
+
+    monkeypatch.setattr(http_bridge_mixin_module, "clock_for", lambda _: SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(http_bridge_mixin_module, "_sleep_for_account_selection_recovery", wait_for_recovery)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: SimpleNamespace(get=AsyncMock(return_value=_bridge_selection_settings())),
+    )
+    monkeypatch.setattr(service, "_select_account_with_budget", select_account)
+    open_upstream = AsyncMock()
+    monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", open_upstream)
+    expected = asyncio.CancelledError if blocker == "cancelled" else ProxyResponseError
+    with pytest.raises(expected):
+        await service._create_http_bridge_session(
+            key,
+            headers={},
+            affinity=proxy_service._AffinityPolicy(),
+            api_key=None,
+            request_model="gpt-5.1",
+            idle_ttl_seconds=120,
+            preferred_account_id="owner",
+            require_preferred_account=True,
+            preferred_account_is_continuity_owner=True,
+            exclude_account_ids={"owner"} if blocker == "excluded" else None,
+            request_deadline=started + request_budget,
+        )
+    open_upstream.assert_not_awaited()
+    if blocker == "timeout":
+        duration = min(35, request_budget)
+        assert now - started == duration
+        assert waits[0] == duration
+        assert waits[-1] == 0
+        assert select_account.await_count == (duration + 1) // 2 + 1
+    elif blocker == "cancelled":
+        assert len(waits) == 1
+    else:
+        assert not waits
+        select_account.assert_awaited_once()

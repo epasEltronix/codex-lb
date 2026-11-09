@@ -8497,6 +8497,131 @@ async def test_v1_responses_http_bridge_reports_unavailable_required_owner_when_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.parametrize("route", ["/v1/responses", "/backend-api/codex/responses"])
+async def test_http_bridge_temporary_required_owner_backoff(async_client, monkeypatch, recover, route):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_required_owner",
+        "http-bridge-required-owner@example.com",
+    )
+    alternate_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_available_other",
+        "http-bridge-available-other@example.com",
+    )
+    owner_account = await _get_account(owner_account_id)
+    alternate_account = await _get_account(alternate_account_id)
+    first_upstream = _ClosingBridgeUpstreamWebSocket()
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_recovered")
+    selection_calls: list[tuple[str, str | None, bool, bool]] = []
+    connect_count = 0
+    wait_calls = []
+    from app.modules.proxy._service.http_bridge import mixin as bridge_mixin
+
+    async def wait_for_recovery(selection, **kwargs):
+        wait_calls.append(kwargs)
+        assert 0 < kwargs["max_sleep_seconds"] <= 35
+        return recover
+
+    monkeypatch.setattr(bridge_mixin, "_sleep_for_account_selection_recovery", wait_for_recovery)
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        request_stage = cast(str, kwargs.get("request_stage", "first_turn"))
+        preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
+        reallocate_sticky = bool(kwargs.get("reallocate_sticky"))
+        fallback_enabled = bool(kwargs.get("fallback_on_preferred_account_unavailable", True))
+        selection_calls.append((request_stage, preferred_account_id, reallocate_sticky, fallback_enabled))
+        if preferred_account_id is None:
+            return AccountSelection(account=owner_account, error_message=None, error_code=None)
+        if fallback_enabled:
+            return AccountSelection(account=alternate_account, error_message=None, error_code=None)
+        assert kwargs.get("preferred_account_is_continuity_owner") is True
+        if wait_calls and recover:
+            return AccountSelection(account=owner_account, error_message=None)
+        return AccountSelection(
+            account=None,
+            error_message="No available accounts",
+            error_code="hard_affinity_saturated",
+        )
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_count
+        connect_count += 1
+        return first_upstream if connect_count == 1 else recovered_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    first = await asyncio.wait_for(
+        async_client.post(
+            route,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "hello",
+                "prompt_cache_key": "http-bridge-required-owner",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200
+    first_events = (
+        [json.loads(line[6:]) for line in first.text.splitlines() if line.startswith("data: {")]
+        if route != "/v1/responses"
+        else []
+    )
+    first_id = (
+        first.json()["id"]
+        if route == "/v1/responses"
+        else next(e["response"]["id"] for e in first_events if e["type"] == "response.completed")
+    )
+
+    second = await asyncio.wait_for(
+        async_client.post(
+            route,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": "continue",
+                "prompt_cache_key": "http-bridge-required-owner",
+                "previous_response_id": first_id,
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    assert len(wait_calls) == 1
+    assert all(not call[3] for call in selection_calls[1:])
+    assert all(call[1] == owner_account.id for call in selection_calls[1:])
+    if recover:
+        assert second.status_code == 200, second.text
+        assert len(selection_calls) == 3
+        assert connect_count == 2
+        assert json.loads(recovered_upstream.sent_text[0])["previous_response_id"] == first_id
+    else:
+        assert second.status_code == 502, second.text
+        assert second.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert len(selection_calls) == 2
+        assert connect_count == 1
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_attributes_and_logs_unavailable_required_owner(
     async_client,
     app_instance,

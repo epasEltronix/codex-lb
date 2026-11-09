@@ -1620,42 +1620,6 @@ class _HTTPBridgeMixin(
             return False
         return True
 
-    def _prune_http_bridge_sessions_locked(self) -> list["_HTTPBridgeSession"]:
-        now = clock_for(self).monotonic()
-        stale_keys: list[_HTTPBridgeSessionKey] = []
-        for key, session in self._http_bridge_sessions.items():
-            if _http_bridge_session_has_admission_waiter(session):
-                continue
-            if session.handoff_in_progress:
-                continue
-            if session.closed:
-                stale_keys.append(key)
-                continue
-            if getattr(session, "unanchored_reservation_id", None) is not None:
-                continue
-            pending_count = self._http_bridge_pending_count_nowait(session, context="idle_prune")
-            if pending_count is None:
-                continue
-            if pending_count:
-                continue
-            if now - session.last_used_at < session.idle_ttl_seconds:
-                continue
-            stale_keys.append(key)
-        sessions_to_close: list[_HTTPBridgeSession] = []
-        for key in stale_keys:
-            session = self._detach_http_bridge_session_locked(key)
-            if session is not None:
-                _log_http_bridge_event(
-                    "evict_idle",
-                    key,
-                    account_id=session.account.id,
-                    model=session.request_model,
-                    cache_key_family=key.affinity_kind,
-                    model_class=_extract_model_class(session.request_model) if session.request_model else None,
-                )
-                sessions_to_close.append(session)
-        return sessions_to_close
-
     _close_http_bridge_session = _helpers_close_http_bridge_session
 
     async def _create_http_bridge_session(
@@ -1710,6 +1674,9 @@ class _HTTPBridgeMixin(
             preferred_account_id,
             affinity.reallocate_sticky,
         )
+        # A first transient-error backoff lasts 30s. Leave a small margin,
+        # without spending the bridge's potentially hours-long request budget.
+        owner_recovery_deadline = min(deadline, clock_for(self).monotonic() + 35.0)
         selected_account_lease: AccountLease | None = None
         while True:
             select_kwargs = {
@@ -1740,6 +1707,28 @@ class _HTTPBridgeMixin(
             if account is None:
                 await self._load_balancer.release_account_lease(selected_account_lease)
                 selected_account_lease = None
+                if (
+                    require_preferred_account
+                    and preferred_account_is_continuity_owner
+                    and preferred_account_id is not None
+                    and preferred_account_id not in excluded_account_ids
+                    and proxy_connect_failover.last_error is None
+                    and not selection.continuity_owner_no_longer_exists
+                    and selection.error_code == "hard_affinity_saturated"
+                    and selection.error_message == "No available accounts"
+                    and await _sleep_for_account_selection_recovery(
+                        selection,
+                        request_id=request_state.request_id,
+                        kind="http_bridge",
+                        request_stage=request_stage,
+                        model=request_model,
+                        max_sleep_seconds=max(0.0, owner_recovery_deadline - clock_for(self).monotonic()),
+                        request_state=request_state,
+                        scheduler=scheduler_for(self),
+                        clock=clock_for(self),
+                    )
+                ):
+                    continue
                 _record_same_account_takeover(
                     preferred_account_id=preferred_account_id,
                     selected_account_id=None,
