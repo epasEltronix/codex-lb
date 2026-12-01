@@ -312,6 +312,7 @@ def responses_input_suffix_retains_prior_output(
     *,
     stored_count: int,
     canonical_lite_developer_index: int | None = None,
+    allow_standalone_developer_prefix: bool = False,
 ) -> bool:
     """Prove that a stored input prefix is followed by prior output and new input."""
 
@@ -320,6 +321,7 @@ def responses_input_suffix_retains_prior_output(
     prefix_state = _direct_tool_call_prefix_state(
         input_items[:stored_count],
         canonical_lite_developer_index=canonical_lite_developer_index,
+        allow_standalone_developer_messages=allow_standalone_developer_prefix,
     )
     if prefix_state is None:
         return False
@@ -402,6 +404,7 @@ def responses_input_suffix_matches_pending_tool_calls(
     stored_count: int,
     pending_tool_calls: Mapping[str, str],
     canonical_lite_developer_index: int | None = None,
+    allow_standalone_developer_prefix: bool = False,
 ) -> bool:
     """Prove the suffix exactly settles the durable prior-response call manifest."""
 
@@ -411,6 +414,7 @@ def responses_input_suffix_matches_pending_tool_calls(
         input_items[:stored_count],
         allow_historical_developer_interleave=True,
         canonical_lite_developer_index=canonical_lite_developer_index,
+        allow_standalone_developer_messages=allow_standalone_developer_prefix,
     )
     if prefix_state is None or prefix_state[0] or prefix_state[1] & pending_tool_calls.keys():
         return False
@@ -449,6 +453,7 @@ def _direct_tool_call_prefix_state(
     *,
     allow_historical_developer_interleave: bool = False,
     canonical_lite_developer_index: int | None = None,
+    allow_standalone_developer_messages: bool = False,
 ) -> tuple[deque[tuple[str, str]], set[str]] | None:
     pending_calls: deque[tuple[str, str]] = deque()
     seen_call_ids: set[str] = set()
@@ -474,6 +479,8 @@ def _direct_tool_call_prefix_state(
             occupies_canonical_lite_position = (
                 canonical_lite_developer_index is not None and index == canonical_lite_developer_index
             )
+            if allow_standalone_developer_messages and developer_message_is_transparent and not pending_calls:
+                continue
             if developer_message_is_transparent and occupies_canonical_lite_position:
                 continue
             historical_interleave_is_bounded = (

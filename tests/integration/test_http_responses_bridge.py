@@ -19126,3 +19126,128 @@ async def test_smart_single_turn_stays_http_before_history_promotes(async_client
     assert len(upstreams) == 1
     assert "reason=smart_single_turn" in caplog.text
     assert "reason=smart_history" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+async def test_idle_connection_expiry_preserves_same_owner_full_tool_history(
+    async_client,
+    app_instance,
+    monkeypatch,
+    route,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(async_client, "expiry_owner", "expiry-owner@example.com")
+    await _import_account(async_client, "expiry_other", "expiry-other@example.com")
+    account = await _get_account(account_id)
+    first_socket = _InterruptedCustomToolUpstreamWebSocket(emit_added=True)
+
+    class Replacement(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text):
+            if json.loads(text).get("previous_response_id"):
+                self.sent_text.append(text)
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "error",
+                                "status": 400,
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "previous_response_not_found",
+                                    "param": "previous_response_id",
+                                    "message": "Previous response not found.",
+                                },
+                            }
+                        ),
+                    )
+                )
+            else:
+                await super().send_text(text)
+
+    replacement = Replacement("resp_expiry_recovered")
+    connects = []
+    selections = []
+
+    async def select_owner(self, deadline, **kwargs):
+        selections.append(kwargs)
+        return AccountSelection(account=account, error_message=None)
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        connects.append(account_id_header)
+        return first_socket if len(connects) == 1 else replacement
+
+    async def refresh(self, target, **kwargs):
+        return target
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", select_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", refresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    initial_input = [
+        {"type": "additional_tools", "role": "developer", "tools": []},
+        {"role": "developer", "content": [{"type": "input_text", "text": "Keep the workshop tidy."}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "Inspect the workshop."}]},
+    ]
+    initial_input.append({"role": "developer", "content": [{"type": "input_text", "text": "Keep safe tools."}]})
+    headers = {"thread-id": "expiry-thread", "user-agent": "codex_cli_rs/0.0.0"}
+    first = await _collect_sse_events(
+        async_client,
+        route,
+        headers=headers,
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Be brief.",
+            "input": initial_input,
+            "stream": True,
+        },
+    )
+    assert any(event["type"] == "response.completed" for event in first)
+    service = get_proxy_service_for_app(app_instance)
+    bridge = next(s for s in service._http_bridge_sessions.values() if s.upstream is first_socket)
+    reader = bridge.upstream_reader
+    assert reader is not None
+    await first_socket._messages.put(
+        _FakeUpstreamMessage(
+            "text",
+            text=json.dumps(
+                {
+                    "type": "error",
+                    "status": 400,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "websocket_connection_limit_reached",
+                        "message": "Responses websocket connection limit reached (60 minutes).",
+                    },
+                }
+            ),
+        )
+    )
+    await first_socket._messages.put(_FakeUpstreamMessage("close", close_code=1000))
+    await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), 5)
+    full_input = [
+        *initial_input,
+        {"type": "reasoning", "id": "rs_expiry", "encrypted_content": "owner-only", "summary": []},
+        {"type": "custom_tool_call", "call_id": "call_custom_shell", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call_custom_shell", "output": "/workshop"},
+    ]
+    second = await _collect_sse_events(
+        async_client,
+        route,
+        headers=headers,
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Be brief.",
+            "input": full_input,
+            "stream": True,
+        },
+    )
+    assert any(event["type"] == "response.completed" for event in second)
+    assert len(connects) == 2
+    assert connects[0] == connects[1]
+    assert len(replacement.sent_text) == 1
+    submitted = json.loads(replacement.sent_text[0])
+    assert "previous_response_id" not in submitted
+    assert submitted["input"] == full_input
+    assert selections[-1]["preferred_account_id"] == account_id
+    assert selections[-1]["fallback_on_preferred_account_unavailable"] is False

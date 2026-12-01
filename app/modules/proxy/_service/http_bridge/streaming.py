@@ -74,6 +74,7 @@ from app.modules.proxy._service.compact import (
 from app.modules.proxy._service.compact import (
     _sticky_key_from_compact_payload as _sticky_key_from_compact_payload,
 )
+from app.modules.proxy._service.http_bridge.connection_expiry import _preserve_expired_owner_full_resend
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_COOLDOWN_SUPPRESSION_ATTR,
     _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE,
@@ -1592,6 +1593,7 @@ class _HTTPBridgeStreamingMixin:
         # dispatch genuinely goes unanchored instead of rebuilding the same
         # wedged reattach through the session-state side door.
         fresh_reattach_anchor_suppressed_quarantined = False
+        expired_owner_full_resend = False
 
         def replay_projection_retains_required_context(
             replay_projection: AccountNeutralReplayProjection,
@@ -1761,8 +1763,18 @@ class _HTTPBridgeStreamingMixin:
                 durable_lookup=durable_lookup,
             )
             forwards_to_active_owner = await self._http_bridge_can_forward_to_active_owner(durable_lookup)
+            expired_owner_full_resend = _preserve_expired_owner_full_resend(
+                self,
+                payload,
+                durable_lookup,
+                bridge_session_key,
+            )
+            # Share the downstream injection/hydration fence; expiry keeps the
+            # same account and never grants account-neutral replay authority.
+            fresh_reattach_anchor_suppressed_quarantined = expired_owner_full_resend
             fresh_reattach_can_use_durable_anchor = (
-                not live_local_session_exists
+                not expired_owner_full_resend
+                and not live_local_session_exists
                 and not forwards_to_active_owner
                 and payload.previous_response_id is None
                 and not payload.conversation

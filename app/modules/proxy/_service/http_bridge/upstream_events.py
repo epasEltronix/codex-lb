@@ -67,6 +67,7 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
     _http_bridge_accepted_capacity_retry_allowed,
     _stage_websocket_request_state_for_replay,
 )
+from app.modules.proxy._service.http_bridge.connection_expiry import _remember_idle_connection_expiry
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
     _await_task_deferring_cancellation,
@@ -2683,6 +2684,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         completed_event_queue: asyncio.Queue[str | None] | None = None
         completed_event_queue_claimed = False
         async with session.pending_lock:
+            _remember_idle_connection_expiry(self, session, event_type, payload)
             matched_request_state = None
             created_request_state = None
             suppress_downstream_event = False
